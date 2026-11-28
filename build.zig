@@ -513,6 +513,59 @@ pub fn build(b: *std.Build) void {
     run_behaviour_fuzz_tests.setName(b.fmt("run behaviour fuzz tests (fuzz seed 0x{x})", .{fuzz_seed}));
     test_step.dependOn(&run_behaviour_fuzz_tests.step);
 
+    // The variation checks: a seeded case of one algorithm compared between
+    // the raw C API and the wrapper, with hostile inputs. The module is shared
+    // by the variation harness below and the tests, so the tests run the real
+    // checks.
+    const variation_checks_mod = b.createModule(.{
+        .root_source_file = b.path("harness/variation_checks.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    variation_checks_mod.addImport("oqs", oqs_mod);
+    variation_checks_mod.addImport("c_api", c_api_mod);
+
+    // Tests of the variation generator and checks. The checks seed the
+    // process-global KAT generator, so the case tests and the fuzz tests each
+    // get their own binary.
+    const variation_generator_mod = b.createModule(.{
+        .root_source_file = b.path("tests/variation_generator.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    variation_generator_mod.addImport("variation_checks", variation_checks_mod);
+    const variation_generator_tests = b.addTest(.{ .root_module = variation_generator_mod });
+    test_step.dependOn(&b.addRunArtifact(variation_generator_tests).step);
+
+    const variation_cases_mod = b.createModule(.{
+        .root_source_file = b.path("tests/variation_cases.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    variation_cases_mod.addImport("oqs", oqs_mod);
+    variation_cases_mod.addImport("variation_checks", variation_checks_mod);
+    const variation_cases_tests = b.addTest(.{ .root_module = variation_cases_mod });
+    test_step.dependOn(&b.addRunArtifact(variation_cases_tests).step);
+
+    // The unit tests inside the variation check files themselves.
+    const variation_checks_tests = b.addTest(.{ .root_module = variation_checks_mod });
+    test_step.dependOn(&b.addRunArtifact(variation_checks_tests).step);
+
+    const variation_fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("tests/variation_fuzz.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    variation_fuzz_mod.addImport("oqs", oqs_mod);
+    variation_fuzz_mod.addImport("variation_checks", variation_checks_mod);
+    const variation_fuzz_options = b.addOptions();
+    variation_fuzz_options.addOption(u64, "fuzz_seed", fuzz_seed);
+    variation_fuzz_mod.addOptions("build_options", variation_fuzz_options);
+    const variation_fuzz_tests = b.addTest(.{ .root_module = variation_fuzz_mod });
+    const run_variation_fuzz_tests = b.addRunArtifact(variation_fuzz_tests);
+    run_variation_fuzz_tests.setName(b.fmt("run variation fuzz tests (fuzz seed 0x{x})", .{fuzz_seed}));
+    test_step.dependOn(&run_variation_fuzz_tests.step);
+
     // Seeded key generation and encapsulation tests for the core and typed
     // KEMs. They compare with the raw C API under fixed seeds and do not seed
     // the KAT RNG, but they get their own binary like the context tests.
