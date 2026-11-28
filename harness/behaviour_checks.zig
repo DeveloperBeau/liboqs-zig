@@ -364,7 +364,7 @@ pub fn checkSigWith(name: []const u8, sig: oqs.Sig, random: std.Random) !void {
     }
 
     try checkSigLengths(allocator, name, pair, &message, signature);
-    try checkHostileSignatures(allocator, name, random, pair, &message, signature.len);
+    try checkHostileSignatures(allocator, name, random, sig, pair.public_key, &message, signature);
 }
 
 fn checkSigLengths(allocator: std.mem.Allocator, name: []const u8, pair: SigPair, message: []const u8, signature: []const u8) !void {
@@ -382,22 +382,67 @@ fn checkSigLengths(allocator: std.mem.Allocator, name: []const u8, pair: SigPair
     try require(name, "sign with an empty secret key", isInvalidKeySize(sig.sign(message, empty)));
 }
 
-fn checkHostileSignatures(allocator: std.mem.Allocator, name: []const u8, random: std.Random, pair: SigPair, message: []const u8, produced: usize) !void {
-    const sig = pair.sig;
+/// An allocation of exactly `len` bytes filled by `fill`. Each hostile
+/// signature is its own allocation, never a slice of a bigger buffer, so the
+/// allocator's bounds are the bounds of the signature. A length of 0 gives the
+/// dangling pointer of an empty Zig slice.
+fn exactAllocation(allocator: std.mem.Allocator, len: usize, fill: ?std.Random, byte: u8) ![]u8 {
+    const bytes = try allocator.alloc(u8, len);
+    if (fill) |random| random.bytes(bytes) else @memset(bytes, byte);
+    return bytes;
+}
+
+/// Checks that hostile signatures are rejected without a crash, on every
+/// verify entry point of `sig`.
+///
+/// `valid` is a signature `sig` made under `public_key` for `message`. Every
+/// result below is false by hand, except the last line that the valid
+/// signature still verifies:
+/// - lengths 0, 1, max / 2, max - 1, the produced length, max, max + 1 and
+///   2 * max, each in its own exact allocation filled with zeros, ones and
+///   random bytes
+/// - the valid signature in a buffer of max bytes, passed as a slice of
+///   length max - 1, so its last byte sits just past the slice
+/// - for the context algorithms, the same with a non-empty context
+///
+/// Without the length guard in `Sig.verify`, an empty signature reaches
+/// liboqs as a dangling pointer, and SLH-DSA and CROSS fault reading it.
+pub fn checkHostileSignatures(allocator: std.mem.Allocator, name: []const u8, random: std.Random, sig: oqs.Sig, public_key: []const u8, message: []const u8, valid: []const u8) !void {
     const max = sig.lengthSignatureMax();
-    const lengths = [_]usize{ max, produced, 1, max / 2, 0, max + 1 };
-    const hostile = try allocator.alloc(u8, max + 1);
-    defer allocator.free(hostile);
+    const lengths = [_]usize{ 0, 1, max / 2, max - 1, valid.len, max, max + 1, 2 * max };
     for (lengths) |len| {
         for (0..3) |pattern| {
-            switch (pattern) {
-                0 => @memset(hostile, 0x00),
-                1 => @memset(hostile, 0xFF),
-                else => random.bytes(hostile),
+            const hostile = switch (pattern) {
+                0 => try exactAllocation(allocator, len, null, 0x00),
+                1 => try exactAllocation(allocator, len, null, 0xFF),
+                else => try exactAllocation(allocator, len, random, 0),
+            };
+            defer allocator.free(hostile);
+            try require(name, "a hostile signature verified", !try sig.verify(message, hostile, public_key));
+            try require(name, "a hostile signature verified with an empty context", !try sig.verifyWithContext(message, hostile, "", public_key));
+            if (sig.supportsContext()) {
+                try require(name, "a hostile signature verified with a context", !try sig.verifyWithContext(message, hostile, "ctx", public_key));
             }
-            try require(name, "a hostile signature verified", !try sig.verify(message, hostile[0..len], pair.public_key));
         }
     }
+
+    // liboqs must not read a signature past the slice it is given.
+    const padded = try allocator.alloc(u8, max);
+    defer allocator.free(padded);
+    @memset(padded, 0);
+    @memcpy(padded[0..valid.len], valid);
+    const cut = padded[0 .. max - 1];
+    try require(name, "a signature cut one byte short of the maximum verified", !try sig.verify(message, cut, public_key));
+    try require(name, "a signature cut one byte short of the maximum verified with an empty context", !try sig.verifyWithContext(message, cut, "", public_key));
+    if (sig.supportsContext()) {
+        try require(name, "a signature cut one byte short of the maximum verified with a context", !try sig.verifyWithContext(message, cut, "ctx", public_key));
+    }
+
+    // The guards must not turn every answer into false.
+    const exact = try allocator.dupe(u8, valid);
+    defer allocator.free(exact);
+    try require(name, "a valid signature in its own allocation was rejected", try sig.verify(message, exact, public_key));
+    try require(name, "a valid signature was rejected with an empty context", try sig.verifyWithContext(message, exact, "", public_key));
 }
 
 // --- Fuzz ----------------------------------------------------------------
