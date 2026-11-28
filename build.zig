@@ -513,6 +513,59 @@ pub fn build(b: *std.Build) void {
     run_behaviour_fuzz_tests.setName(b.fmt("run behaviour fuzz tests (fuzz seed 0x{x})", .{fuzz_seed}));
     test_step.dependOn(&run_behaviour_fuzz_tests.step);
 
+    // The variation checks: a seeded case of one algorithm compared between
+    // the raw C API and the wrapper, with hostile inputs. The module is shared
+    // by the variation harness below and the tests, so the tests run the real
+    // checks.
+    const variation_checks_mod = b.createModule(.{
+        .root_source_file = b.path("harness/variation_checks.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    variation_checks_mod.addImport("oqs", oqs_mod);
+    variation_checks_mod.addImport("c_api", c_api_mod);
+
+    // Tests of the variation generator and checks. The checks seed the
+    // process-global KAT generator, so the case tests and the fuzz tests each
+    // get their own binary.
+    const variation_generator_mod = b.createModule(.{
+        .root_source_file = b.path("tests/variation_generator.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    variation_generator_mod.addImport("variation_checks", variation_checks_mod);
+    const variation_generator_tests = b.addTest(.{ .root_module = variation_generator_mod });
+    test_step.dependOn(&b.addRunArtifact(variation_generator_tests).step);
+
+    const variation_cases_mod = b.createModule(.{
+        .root_source_file = b.path("tests/variation_cases.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    variation_cases_mod.addImport("oqs", oqs_mod);
+    variation_cases_mod.addImport("variation_checks", variation_checks_mod);
+    const variation_cases_tests = b.addTest(.{ .root_module = variation_cases_mod });
+    test_step.dependOn(&b.addRunArtifact(variation_cases_tests).step);
+
+    // The unit tests inside the variation check files themselves.
+    const variation_checks_tests = b.addTest(.{ .root_module = variation_checks_mod });
+    test_step.dependOn(&b.addRunArtifact(variation_checks_tests).step);
+
+    const variation_fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("tests/variation_fuzz.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    variation_fuzz_mod.addImport("oqs", oqs_mod);
+    variation_fuzz_mod.addImport("variation_checks", variation_checks_mod);
+    const variation_fuzz_options = b.addOptions();
+    variation_fuzz_options.addOption(u64, "fuzz_seed", fuzz_seed);
+    variation_fuzz_mod.addOptions("build_options", variation_fuzz_options);
+    const variation_fuzz_tests = b.addTest(.{ .root_module = variation_fuzz_mod });
+    const run_variation_fuzz_tests = b.addRunArtifact(variation_fuzz_tests);
+    run_variation_fuzz_tests.setName(b.fmt("run variation fuzz tests (fuzz seed 0x{x})", .{fuzz_seed}));
+    test_step.dependOn(&run_variation_fuzz_tests.step);
+
     // Seeded key generation and encapsulation tests for the core and typed
     // KEMs. They compare with the raw C API under fixed seeds and do not seed
     // the KAT RNG, but they get their own binary like the context tests.
@@ -669,6 +722,32 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_behaviour_filtered.step);
 
     // ------------------------------------------------------------------
+    // Variation harness: seeded variations and hostile inputs, the raw C API
+    // against the Zig wrapper, over every enabled KEM and stateless signature
+    // scheme. Built in the optimize mode of this build, like behaviour. See
+    // tools/variations.sh.
+    // ------------------------------------------------------------------
+    const variation_mod = b.createModule(.{
+        .root_source_file = b.path("harness/variation.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    variation_mod.addImport("oqs", oqs_mod);
+    variation_mod.addImport("variation_checks", variation_checks_mod);
+    const variation_exe = b.addExecutable(.{ .name = "variation", .root_module = variation_mod });
+    const install_variation = b.addInstallArtifact(variation_exe, .{});
+
+    // A filtered run of the script on five fast algorithms, in `zig build test`:
+    // it must end with VARIATION PARITY FILTERED OK and never with the line of
+    // a full run. It needs the installed variation executable, which
+    // tools/run-shards.sh runs.
+    const run_variations_filtered = b.addSystemCommand(&.{ "bash", "tools/variations-filtered-test.sh" });
+    run_variations_filtered.setName("run filtered variations script test");
+    run_variations_filtered.step.dependOn(&install_variation.step);
+    run_variations_filtered.has_side_effects = true;
+    test_step.dependOn(&run_variations_filtered.step);
+
+    // ------------------------------------------------------------------
     // Parity gate: full-coverage byte-identical diff of cref vs zref.
     // Script-driven (addSystemCommand) so the sharded harnesses stream
     // per-algorithm progress live. A Zig test would buffer it, and a
@@ -687,6 +766,23 @@ pub fn build(b: *std.Build) void {
     run_stfl_parity.step.dependOn(&run_parity.step);
     run_stfl_parity.has_side_effects = true;
     parity_step.dependOn(&run_stfl_parity.step);
+
+    // The variation check runs after the stateful check, so `zig build parity`
+    // covers it. It sits outside the frozen snapshot. See tools/variations.sh.
+    const run_variations_after_parity = b.addSystemCommand(&.{ "bash", "tools/variations.sh" });
+    run_variations_after_parity.setName("run variations after parity");
+    run_variations_after_parity.step.dependOn(&install_variation.step);
+    run_variations_after_parity.step.dependOn(&run_stfl_parity.step);
+    run_variations_after_parity.has_side_effects = true;
+    parity_step.dependOn(&run_variations_after_parity.step);
+
+    // The same script as its own step, so it can run without the 262-algorithm
+    // compare in front of it.
+    const run_variations = b.addSystemCommand(&.{ "bash", "tools/variations.sh" });
+    run_variations.step.dependOn(&install_variation.step);
+    run_variations.has_side_effects = true;
+    const variations_step = b.step("variations", "Seeded and hostile parity: C library vs Zig wrapper");
+    variations_step.dependOn(&run_variations.step);
 
     // ------------------------------------------------------------------
     // Snapshot gate: zref output vs frozen liboqs reference digests.
