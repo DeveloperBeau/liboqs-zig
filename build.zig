@@ -463,6 +463,23 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     behaviour_checks_mod.addImport("oqs", oqs_mod);
+    // Signature length tests for the core and typed verify. They share the
+    // hostile signature check with the behaviour harness and use the system RNG.
+    const sig_length_mod = b.createModule(.{
+        .root_source_file = b.path("tests/sig_length.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    sig_length_mod.addImport("oqs", oqs_mod);
+    sig_length_mod.addImport("behaviour_checks", behaviour_checks_mod);
+    const sig_length_options = b.addOptions();
+    sig_length_options.addOption(u64, "fuzz_seed", fuzz_seed);
+    sig_length_mod.addOptions("build_options", sig_length_options);
+    const sig_length_tests = b.addTest(.{ .root_module = sig_length_mod });
+    const run_sig_length_tests = b.addRunArtifact(sig_length_tests);
+    run_sig_length_tests.setName(b.fmt("run sig_length tests (fuzz seed 0x{x})", .{fuzz_seed}));
+    test_step.dependOn(&run_sig_length_tests.step);
+
     const behaviour_tests_mod = b.createModule(.{
         .root_source_file = b.path("tests/behaviour.zig"),
         .target = target,

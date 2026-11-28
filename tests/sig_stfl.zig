@@ -302,6 +302,79 @@ test "verify rejects a tampered message, a flipped signature byte, another key p
     }
 }
 
+// A signature of exactly `len` bytes in its own allocation, filled with `byte`.
+// An allocation of length 0 has the dangling pointer of an empty Zig slice.
+fn exactSignature(len: usize, byte: u8) ![]u8 {
+    const bytes = try std.testing.allocator.alloc(u8, len);
+    @memset(bytes, byte);
+    return bytes;
+}
+
+test "verify returns false for an empty, short, long or cut signature, each in its own exact allocation, and still accepts a valid one" {
+    // The liboqs stateful verify reads the signature before it checks the
+    // length for some variants. std.testing.allocator catches a leak or a
+    // double free of the exact allocations. It cannot see a read past the end
+    // of one unless the pointer faults, and the AddressSanitizer is not
+    // available in this build. The empty signature faulting without the fix,
+    // and these passing, is the evidence.
+    for ([_]Expected{ xmss_h10, lms_h5_w8 }) |e| {
+        var f = try Fixture.init(e.name);
+        defer f.deinit();
+        const max = e.signature;
+        try std.testing.expectEqual(max, f.sig.lengthSignatureMax());
+
+        const valid = try f.sig.sign(message, &f.secret_key);
+        defer std.testing.allocator.free(valid);
+        try std.testing.expectEqual(max, valid.len);
+
+        for ([_]usize{ 0, 1, max / 2, max - 1, max + 1, 2 * max }) |len| {
+            for ([_]u8{ 0x00, 0xFF, 0xA5 }) |byte| {
+                const hostile = try exactSignature(len, byte);
+                defer std.testing.allocator.free(hostile);
+                if (try f.sig.verify(message, hostile, f.public_key)) {
+                    std.debug.print("{s}: a hostile signature of {d} bytes verified\n", .{ e.name, len });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+
+        // A valid signature with its last byte just past the slice.
+        const padded = try std.testing.allocator.alloc(u8, max);
+        defer std.testing.allocator.free(padded);
+        @memset(padded, 0);
+        @memcpy(padded[0..valid.len], valid);
+        try std.testing.expect(!try f.sig.verify(message, padded[0 .. max - 1], f.public_key));
+
+        // A valid signature in its own allocation still verifies.
+        const exact = try std.testing.allocator.dupe(u8, valid);
+        defer std.testing.allocator.free(exact);
+        try std.testing.expect(try f.sig.verify(message, exact, f.public_key));
+        // A valid signature with one extra byte after it does not.
+        const longer = try std.testing.allocator.alloc(u8, max + 1);
+        defer std.testing.allocator.free(longer);
+        @memcpy(longer[0..max], valid);
+        longer[max] = 0;
+        try std.testing.expect(!try f.sig.verify(message, longer, f.public_key));
+    }
+}
+
+test "the typed stateful isValidSignature returns false for an empty, short and long signature and true for the valid one" {
+    const T = oqs.sig_stfl.LmsSha256H5W8;
+    var kp = try T.generateKeyPair(std.testing.allocator);
+    defer kp.public_key.deinit();
+    defer kp.secret_key.deinit();
+    var signature = try kp.secret_key.sign(message);
+    defer signature.deinit();
+    const max = T.signature_max_length;
+    try std.testing.expectEqual(@as(usize, 1296), max);
+    for ([_]usize{ 0, 1, max - 1, max + 1 }) |len| {
+        const hostile = try exactSignature(len, 0xA5);
+        defer std.testing.allocator.free(hostile);
+        try std.testing.expect(!try kp.public_key.isValidSignature(message, hostile));
+    }
+    try std.testing.expect(try kp.public_key.isValidSignature(message, signature.bytes));
+}
+
 test "init with an unknown name returns AlgorithmNotAvailable" {
     try std.testing.expectError(oqs.OqsError.AlgorithmNotAvailable, oqs.SigStfl.init(std.testing.allocator, "XMSS-NOT-A-VARIANT"));
     try std.testing.expectError(oqs.OqsError.AlgorithmNotAvailable, oqs.SigStfl.init(std.testing.allocator, "ML-DSA-65"));

@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c.zig").c;
 const oqs_init = @import("init.zig");
 const OqsError = @import("errors.zig").OqsError;
+const bounded_signature = @import("bounded_signature.zig");
 
 pub const Sig = struct {
     allocator: std.mem.Allocator,
@@ -51,9 +52,25 @@ pub const Sig = struct {
         return out;
     }
 
+    /// True if `signature` is valid for `message` under `public_key`.
+    ///
+    /// A public key of the wrong length returns `InvalidKeySize`. A signature
+    /// longer than `lengthSignatureMax` returns false without calling liboqs.
+    /// A shorter or empty signature returns false, and liboqs reads it from a
+    /// private zero padded copy, so it never reads past the caller's bytes.
+    /// Returns `OutOfMemory` if that copy cannot be allocated.
     pub fn verify(self: Sig, message: []const u8, signature: []const u8, public_key: []const u8) OqsError!bool {
         if (public_key.len != self.lengthPublicKey()) return OqsError.InvalidKeySize;
-        return c.OQS_SIG_verify(self.handle, message.ptr, message.len, signature.ptr, signature.len, public_key.ptr) == c.OQS_SUCCESS;
+        const call = struct {
+            fn run(args: VerifyArgs, sig_ptr: [*]const u8, sig_len: usize) bool {
+                return c.OQS_SIG_verify(args.handle, args.message.ptr, args.message.len, sig_ptr, sig_len, args.public_key.ptr) == c.OQS_SUCCESS;
+            }
+        }.run;
+        return bounded_signature.verifyWithin(self.allocator, self.lengthSignatureMax(), signature, VerifyArgs{
+            .handle = self.handle,
+            .message = message,
+            .public_key = public_key,
+        }, call);
     }
 
     /// True if liboqs can sign and verify with a non-empty context string for this algorithm.
@@ -98,10 +115,38 @@ pub const Sig = struct {
     /// support, or a context over 255 bytes, gives false and not an error,
     /// because liboqs rejects those as it rejects a bad signature. A public
     /// key of the wrong length returns `InvalidKeySize`.
+    ///
+    /// The signature is handled as in `verify`. A signature longer than
+    /// `lengthSignatureMax` gives false without calling liboqs. A shorter or
+    /// empty one gives false and liboqs reads it from a private zero padded
+    /// copy. Returns `OutOfMemory` if that copy cannot be allocated.
     pub fn verifyWithContext(self: Sig, message: []const u8, signature: []const u8, context: []const u8, public_key: []const u8) OqsError!bool {
         if (public_key.len != self.lengthPublicKey()) return OqsError.InvalidKeySize;
-        return c.OQS_SIG_verify_with_ctx_str(self.handle, message.ptr, message.len, signature.ptr, signature.len, contextPointer(context), context.len, public_key.ptr) == c.OQS_SUCCESS;
+        const call = struct {
+            fn run(args: VerifyContextArgs, sig_ptr: [*]const u8, sig_len: usize) bool {
+                return c.OQS_SIG_verify_with_ctx_str(args.handle, args.message.ptr, args.message.len, sig_ptr, sig_len, contextPointer(args.context), args.context.len, args.public_key.ptr) == c.OQS_SUCCESS;
+            }
+        }.run;
+        return bounded_signature.verifyWithin(self.allocator, self.lengthSignatureMax(), signature, VerifyContextArgs{
+            .handle = self.handle,
+            .message = message,
+            .context = context,
+            .public_key = public_key,
+        }, call);
     }
+};
+
+const VerifyArgs = struct {
+    handle: *c.OQS_SIG,
+    message: []const u8,
+    public_key: []const u8,
+};
+
+const VerifyContextArgs = struct {
+    handle: *c.OQS_SIG,
+    message: []const u8,
+    context: []const u8,
+    public_key: []const u8,
 };
 
 // The longest context string FIPS 204 and FIPS 205 allow. ML-DSA and SLH-DSA
@@ -258,4 +303,98 @@ test "signWithContext returns OutOfMemory when the signature buffer cannot be al
     defer sig.deinit();
     const sk: [2560]u8 = @splat(0);
     try std.testing.expectError(OqsError.OutOfMemory, sig.signWithContext("m", "ctx", &sk));
+}
+
+// Stands in for the verify and verify_with_ctx_str function pointers of an
+// OQS_SIG and records the signature that reaches liboqs.
+const VerifyRecorder = struct {
+    var calls: usize = 0;
+    var pointer: ?[*c]const u8 = null;
+    var length: usize = 0;
+
+    fn reset() void {
+        calls = 0;
+        pointer = null;
+        length = 0;
+    }
+
+    fn verify(message: [*c]const u8, message_len: usize, signature: [*c]const u8, signature_len: usize, public_key: [*c]const u8) callconv(.c) c.OQS_STATUS {
+        _ = message;
+        _ = message_len;
+        _ = public_key;
+        calls += 1;
+        pointer = signature;
+        length = signature_len;
+        return c.OQS_SUCCESS;
+    }
+
+    fn verifyWithContext(message: [*c]const u8, message_len: usize, signature: [*c]const u8, signature_len: usize, ctx_str: [*c]const u8, ctx_str_len: usize, public_key: [*c]const u8) callconv(.c) c.OQS_STATUS {
+        _ = ctx_str;
+        _ = ctx_str_len;
+        return verify(message, message_len, signature, signature_len, public_key);
+    }
+};
+
+const Entry = enum { verify, verify_with_context };
+
+// ML-DSA-44 with liboqs verify functions that accept anything, so what the
+// wrapper hands them is the only thing a test can see.
+fn acceptingSig(entry: Entry) !Sig {
+    var sig = try Sig.init(std.testing.allocator, "ML-DSA-44");
+    switch (entry) {
+        .verify => sig.handle.verify = VerifyRecorder.verify,
+        .verify_with_context => sig.handle.verify_with_ctx_str = VerifyRecorder.verifyWithContext,
+    }
+    VerifyRecorder.reset();
+    return sig;
+}
+
+fn callEntry(sig: Sig, entry: Entry, signature: []const u8) !bool {
+    const pk: [1312]u8 = @splat(0);
+    return switch (entry) {
+        .verify => sig.verify("m", signature, &pk),
+        .verify_with_context => sig.verifyWithContext("m", signature, "", &pk),
+    };
+}
+
+test "verify and verifyWithContext never hand liboqs a signature longer than the maximum" {
+    for ([_]Entry{ .verify, .verify_with_context }) |entry| {
+        var sig = try acceptingSig(entry);
+        defer sig.deinit();
+        const long = try std.testing.allocator.alloc(u8, sig.lengthSignatureMax() + 1);
+        defer std.testing.allocator.free(long);
+        @memset(long, 0x11);
+        try std.testing.expect(!try callEntry(sig, entry, long));
+        try std.testing.expectEqual(@as(usize, 0), VerifyRecorder.calls);
+    }
+}
+
+test "verify and verifyWithContext hand liboqs a signature of the maximum length as the caller's own bytes" {
+    for ([_]Entry{ .verify, .verify_with_context }) |entry| {
+        var sig = try acceptingSig(entry);
+        defer sig.deinit();
+        const exact = try std.testing.allocator.alloc(u8, sig.lengthSignatureMax());
+        defer std.testing.allocator.free(exact);
+        @memset(exact, 0x22);
+        try std.testing.expect(try callEntry(sig, entry, exact));
+        try std.testing.expectEqual(@as(usize, 1), VerifyRecorder.calls);
+        try std.testing.expect(VerifyRecorder.pointer.? == exact.ptr);
+        try std.testing.expectEqual(exact.len, VerifyRecorder.length);
+    }
+}
+
+test "verify and verifyWithContext hand liboqs a short or empty signature as a private copy with its real length" {
+    for ([_]Entry{ .verify, .verify_with_context }) |entry| {
+        for ([_]usize{ 0, 1, 2419 }) |len| {
+            var sig = try acceptingSig(entry);
+            defer sig.deinit();
+            const short = try std.testing.allocator.alloc(u8, len);
+            defer std.testing.allocator.free(short);
+            @memset(short, 0x33);
+            try std.testing.expect(try callEntry(sig, entry, short));
+            try std.testing.expectEqual(@as(usize, 1), VerifyRecorder.calls);
+            try std.testing.expect(VerifyRecorder.pointer.? != short.ptr);
+            try std.testing.expectEqual(len, VerifyRecorder.length);
+        }
+    }
 }

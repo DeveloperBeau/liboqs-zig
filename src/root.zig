@@ -48,6 +48,7 @@ test {
     _ = @import("architecture_test.zig");
     _ = @import("rng.zig");
     _ = @import("kem.zig");
+    _ = @import("bounded_signature.zig");
     _ = @import("sig.zig");
     _ = @import("sig_stfl.zig");
     _ = @import("sig_stfl_secret_key.zig");
