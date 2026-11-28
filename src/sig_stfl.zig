@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c.zig").c;
 const oqs_init = @import("init.zig");
 const OqsError = @import("errors.zig").OqsError;
+const bounded_signature = @import("bounded_signature.zig");
 const SigStflSecretKey = @import("sig_stfl_secret_key.zig").SigStflSecretKey;
 
 /// A stateful hash-based signature algorithm (XMSS, XMSS^MT or LMS), chosen by its liboqs name at run time.
@@ -89,10 +90,24 @@ pub const SigStfl = struct {
 
     /// True if `signature` is a valid signature of `message` under `public_key`.
     ///
-    /// liboqs rejects a signature whose length differs from `lengthSignatureMax`.
+    /// Every signature of a stateful variant has the length `lengthSignatureMax`,
+    /// so a signature of any other length is invalid. A public key of the wrong
+    /// length returns `InvalidKeySize`. A longer signature returns false without
+    /// calling liboqs. A shorter or empty one returns false, and liboqs reads it
+    /// from a private zero padded copy, so it never reads past the caller's
+    /// bytes. Returns `OutOfMemory` if that copy cannot be allocated.
     pub fn verify(self: SigStfl, message: []const u8, signature: []const u8, public_key: []const u8) OqsError!bool {
         if (public_key.len != self.lengthPublicKey()) return OqsError.InvalidKeySize;
-        return c.OQS_SIG_STFL_verify(self.handle, message.ptr, message.len, signature.ptr, signature.len, public_key.ptr) == c.OQS_SUCCESS;
+        const call = struct {
+            fn run(args: VerifyArgs, sig_ptr: [*]const u8, sig_len: usize) bool {
+                return c.OQS_SIG_STFL_verify(args.handle, args.message.ptr, args.message.len, sig_ptr, sig_len, args.public_key.ptr) == c.OQS_SUCCESS;
+            }
+        }.run;
+        return bounded_signature.verifyWithin(self.allocator, self.lengthSignatureMax(), signature, VerifyArgs{
+            .handle = self.handle,
+            .message = message,
+            .public_key = public_key,
+        }, call);
     }
 
     /// The number of signatures `secret_key` can still make, as liboqs counts it.
@@ -123,6 +138,12 @@ pub const SigStfl = struct {
     fn owns(self: SigStfl, secret_key: SigStflSecretKey) bool {
         return std.mem.orderZ(u8, self.handle.method_name, secret_key.algorithm) == .eq;
     }
+};
+
+const VerifyArgs = struct {
+    handle: *c.OQS_SIG_STFL,
+    message: []const u8,
+    public_key: []const u8,
 };
 
 // liboqs reports a failed key generation through the status alone.
@@ -299,5 +320,62 @@ test "a failed store makes sign return SignFailed with no signature, and the use
         try std.testing.expectEqual(e.sigs_total - 2, recorder.stored_remaining.?);
         try std.testing.expectEqual(@as(u32, 1), signatureIndex(e, s));
         try std.testing.expect(try sig.verify("the quick brown fox", s, kp.public_key));
+    }
+}
+
+// Stands in for the verify function pointer of one variant and records the
+// signature that reaches liboqs.
+const VerifyRecorder = struct {
+    var calls: usize = 0;
+    var pointer: ?[*c]const u8 = null;
+    var length: usize = 0;
+
+    fn verify(message: [*c]const u8, message_len: usize, signature: [*c]const u8, signature_len: usize, public_key: [*c]const u8) callconv(.c) c.OQS_STATUS {
+        _ = message;
+        _ = message_len;
+        _ = public_key;
+        calls += 1;
+        pointer = signature;
+        length = signature_len;
+        return c.OQS_SUCCESS;
+    }
+};
+
+test "verify hands liboqs nothing when the signature is too long, the caller's bytes at the exact length, and a private copy with the real length when it is short" {
+    const a = std.testing.allocator;
+    var sig = try SigStfl.init(a, "LMS_SHA256_H5_W8");
+    defer sig.deinit();
+    // A copy of the method table with only the verify entry replaced, so the
+    // real dispatcher and the real wrapper code run.
+    var table = sig.handle.*;
+    table.verify = VerifyRecorder.verify;
+    const accepting = SigStfl{ .allocator = a, .handle = &table };
+    const pk: [60]u8 = @splat(0);
+    const max = accepting.lengthSignatureMax();
+    VerifyRecorder.calls = 0;
+
+    const long = try a.alloc(u8, max + 1);
+    defer a.free(long);
+    @memset(long, 0x11);
+    try std.testing.expect(!try accepting.verify("m", long, &pk));
+    try std.testing.expectEqual(@as(usize, 0), VerifyRecorder.calls);
+
+    const exact = try a.alloc(u8, max);
+    defer a.free(exact);
+    @memset(exact, 0x22);
+    try std.testing.expect(try accepting.verify("m", exact, &pk));
+    try std.testing.expectEqual(@as(usize, 1), VerifyRecorder.calls);
+    try std.testing.expect(VerifyRecorder.pointer.? == exact.ptr);
+    try std.testing.expectEqual(max, VerifyRecorder.length);
+
+    for ([_]usize{ 0, 1, max - 1 }) |len| {
+        const short = try a.alloc(u8, len);
+        defer a.free(short);
+        @memset(short, 0x33);
+        const before = VerifyRecorder.calls;
+        try std.testing.expect(try accepting.verify("m", short, &pk));
+        try std.testing.expectEqual(before + 1, VerifyRecorder.calls);
+        try std.testing.expect(VerifyRecorder.pointer.? != short.ptr);
+        try std.testing.expectEqual(len, VerifyRecorder.length);
     }
 }
