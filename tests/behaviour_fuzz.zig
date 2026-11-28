@@ -43,6 +43,42 @@ fn seedKat(random: std.Random) void {
     oqs.testing.seedKat(&seed);
 }
 
+test "OV-Is-pkc: one flipped public key bit can leave a signature valid, and the 64 bit flip of the fuzz check rejects it" {
+    // A flipped bit changes one coefficient of the public map, which is
+    // multiplied by two signature variables. When either is zero the key still
+    // verifies the signature. This is why the fuzz check flips many bits.
+    var sig = try oqs.Sig.init(a, "OV-Is-pkc");
+    defer sig.deinit();
+    var seed: [48]u8 = undefined;
+    for (&seed, 0..) |*byte, i| byte.* = @intCast(i);
+    oqs.testing.seedKat(&seed);
+    const kp = try sig.keypair();
+    defer a.free(kp.public_key);
+    defer a.free(kp.secret_key);
+    const message = "a fixed message for the flipped public key test";
+    oqs.testing.seedKat(&seed);
+    const signature = try sig.sign(message, kp.secret_key);
+    defer a.free(signature);
+    try std.testing.expect(try sig.verify(message, signature, kp.public_key));
+
+    const bad_key = try a.dupe(u8, kp.public_key);
+    defer a.free(bad_key);
+    const bits = bad_key.len * 8;
+    var found = false;
+    for (0..400) |i| {
+        const bit = (i * 1_000_003 + 17) % bits;
+        checks.flipBit(bad_key, bit);
+        if (try sig.verify(message, signature, bad_key)) found = true;
+        checks.flipBit(bad_key, bit);
+        if (found) break;
+    }
+    try std.testing.expect(found);
+
+    var prng = std.Random.DefaultPrng.init(0x64);
+    checks.flipDistinctBits(prng.random(), bad_key, checks.key_flip_count);
+    try std.testing.expect(!try sig.verify(message, signature, bad_key));
+}
+
 test "fuzz: ML-KEM-512 with one bit of the public key or the secret key flipped never gives the encapsulated secret" {
     // Hand-written from the liboqs ML-KEM source. The secret key is dk_pke
     // (768 bytes), ek (800), H(ek) (32), z (32).

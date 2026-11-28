@@ -453,6 +453,28 @@ fn seedKat(random: std.Random) void {
     oqs.testing.seedKat(&seed);
 }
 
+/// How many public key bits the signature fuzz check flips.
+pub const key_flip_count = 64;
+
+/// Flips `count` distinct bits of `bytes`. One flipped bit of a multivariate
+/// public key can leave a signature valid, because it changes one coefficient
+/// that is multiplied by two signature variables and either may be zero. Many
+/// flips cannot all hide. The bits are distinct so no flip cancels another.
+pub fn flipDistinctBits(random: std.Random, bytes: []u8, comptime count: usize) void {
+    std.debug.assert(bytes.len * 8 >= count);
+    var chosen: [count]usize = undefined;
+    for (0..count) |i| {
+        while (true) {
+            const bit = random.uintLessThan(usize, bytes.len * 8);
+            if (std.mem.indexOfScalar(usize, chosen[0..i], bit) == null) {
+                chosen[i] = bit;
+                break;
+            }
+        }
+        flipBit(bytes, chosen[i]);
+    }
+}
+
 /// Flips between one and three distinct bits of `bytes`.
 fn flipSome(random: std.Random, bytes: []u8) void {
     const count = 1 + random.uintLessThan(usize, 3);
@@ -522,7 +544,7 @@ pub fn fuzzKemWith(name: []const u8, kem: oqs.Kem, random: std.Random, rounds: u
 /// random seed, always verifies.
 /// False positives: a message with bits flipped, cut or extended, a
 /// signature cut or extended, a random signature, the public key of another
-/// pair, and a public key with a bit flipped never verify. A signature with
+/// pair, and a public key with 64 bits flipped never verify. A signature with
 /// bits flipped never verifies when the scheme claims SUF-CMA.
 pub fn fuzzSig(allocator: std.mem.Allocator, name: [:0]const u8, random: std.Random, rounds: usize) !void {
     var sig = try oqs.Sig.init(allocator, name);
@@ -582,8 +604,8 @@ pub fn fuzzSigWith(name: []const u8, sig: oqs.Sig, random: std.Random, rounds: u
         try require(name, "fuzz: a signature verified under another public key", !try sig.verify(message, signature, other.public_key));
         const bad_key = try allocator.dupe(u8, kp.public_key);
         defer allocator.free(bad_key);
-        flipBit(bad_key, random.uintLessThan(usize, bad_key.len * 8));
-        try require(name, "fuzz: a signature verified under a public key with a flipped bit", !try sig.verify(message, signature, bad_key));
+        flipDistinctBits(random, bad_key, key_flip_count);
+        try require(name, "fuzz: a signature verified under a public key with flipped bits", !try sig.verify(message, signature, bad_key));
     }
 }
 
@@ -606,6 +628,17 @@ test "flipPositions starts with the first, middle and last bit" {
     try std.testing.expectEqual(@as(usize, 40), positions[1]);
     try std.testing.expectEqual(@as(usize, 79), positions[2]);
     for (positions) |p| try std.testing.expect(p < 80);
+}
+
+test "flipDistinctBits flips exactly the count of distinct bits asked for" {
+    var prng = std.Random.DefaultPrng.init(3);
+    for (0..50) |_| {
+        var bytes: [16]u8 = @splat(0);
+        flipDistinctBits(prng.random(), &bytes, key_flip_count);
+        var ones: usize = 0;
+        for (bytes) |b| ones += @popCount(b);
+        try std.testing.expectEqual(@as(usize, key_flip_count), ones);
+    }
 }
 
 test "flipSome flips one to three distinct bits" {
