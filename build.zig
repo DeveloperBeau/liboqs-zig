@@ -722,6 +722,32 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_behaviour_filtered.step);
 
     // ------------------------------------------------------------------
+    // Variation harness: seeded variations and hostile inputs, the raw C API
+    // against the Zig wrapper, over every enabled KEM and stateless signature
+    // scheme. Built in the optimize mode of this build, like behaviour. See
+    // tools/variations.sh.
+    // ------------------------------------------------------------------
+    const variation_mod = b.createModule(.{
+        .root_source_file = b.path("harness/variation.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    variation_mod.addImport("oqs", oqs_mod);
+    variation_mod.addImport("variation_checks", variation_checks_mod);
+    const variation_exe = b.addExecutable(.{ .name = "variation", .root_module = variation_mod });
+    const install_variation = b.addInstallArtifact(variation_exe, .{});
+
+    // A filtered run of the script on five fast algorithms, in `zig build test`:
+    // it must end with VARIATION PARITY FILTERED OK and never with the line of
+    // a full run. It needs the installed variation executable, which
+    // tools/run-shards.sh runs.
+    const run_variations_filtered = b.addSystemCommand(&.{ "bash", "tools/variations-filtered-test.sh" });
+    run_variations_filtered.setName("run filtered variations script test");
+    run_variations_filtered.step.dependOn(&install_variation.step);
+    run_variations_filtered.has_side_effects = true;
+    test_step.dependOn(&run_variations_filtered.step);
+
+    // ------------------------------------------------------------------
     // Parity gate: full-coverage byte-identical diff of cref vs zref.
     // Script-driven (addSystemCommand) so the sharded harnesses stream
     // per-algorithm progress live. A Zig test would buffer it, and a
@@ -740,6 +766,23 @@ pub fn build(b: *std.Build) void {
     run_stfl_parity.step.dependOn(&run_parity.step);
     run_stfl_parity.has_side_effects = true;
     parity_step.dependOn(&run_stfl_parity.step);
+
+    // The variation check runs after the stateful check, so `zig build parity`
+    // covers it. It sits outside the frozen snapshot. See tools/variations.sh.
+    const run_variations_after_parity = b.addSystemCommand(&.{ "bash", "tools/variations.sh" });
+    run_variations_after_parity.setName("run variations after parity");
+    run_variations_after_parity.step.dependOn(&install_variation.step);
+    run_variations_after_parity.step.dependOn(&run_stfl_parity.step);
+    run_variations_after_parity.has_side_effects = true;
+    parity_step.dependOn(&run_variations_after_parity.step);
+
+    // The same script as its own step, so it can run without the 262-algorithm
+    // compare in front of it.
+    const run_variations = b.addSystemCommand(&.{ "bash", "tools/variations.sh" });
+    run_variations.step.dependOn(&install_variation.step);
+    run_variations.has_side_effects = true;
+    const variations_step = b.step("variations", "Seeded and hostile parity: C library vs Zig wrapper");
+    variations_step.dependOn(&run_variations.step);
 
     // ------------------------------------------------------------------
     // Snapshot gate: zref output vs frozen liboqs reference digests.
